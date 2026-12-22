@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>A level solver</title>
+<style>
+:root{--accent:#6c3df4;--bg:#f3f1fb;--card:#fff;--ink:#1c1830;--size:16px}
+.dark{--bg:#14121f;--card:#221f33;--ink:#eeeaff}
+body{margin:0;padding:12px;font-family:-apple-system,Helvetica,sans-serif;background:var(--bg);color:var(--ink);font-size:var(--size);transition:background .3s,color .3s}
+h1{font-size:20px;margin:-12px -12px 12px;padding:18px 12px;background:var(--accent);color:#fff}
+textarea,input,select,button{box-sizing:border-box;width:100%;font-size:16px;border-radius:10px;margin-bottom:8px;font-family:inherit}
+textarea,input,select{padding:10px;border:1px solid var(--accent);background:var(--card);color:var(--ink);-webkit-appearance:none}
+input[type=file]{-webkit-appearance:auto}
+input[type=color]{height:42px;padding:4px}
+button{padding:12px;border:0;background:var(--accent);color:#fff;transition:transform .1s,opacity .2s}
+button:active{transform:scale(.97)}
+button.plain{background:var(--card);color:var(--ink)}
+button:disabled{opacity:.5}
+.msg{background:var(--card);border-radius:10px;padding:12px;margin-bottom:8px;white-space:pre-wrap;word-wrap:break-word;line-height:1.5;-webkit-animation:in .25s ease-out;animation:in .25s ease-out}
+.me{border-left:4px solid var(--accent)}
+.wait{-webkit-animation:pulse 1s infinite alternate;animation:pulse 1s infinite alternate}
+.copy{display:block;width:auto;margin:10px 0 0;padding:6px 12px;font-size:13px}
+@keyframes in{from{opacity:0;transform:translateY(8px)}}
+@keyframes pulse{to{opacity:.4}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<h1>A level solver</h1>
+<div id="setup">
+  <input id="key" type="password" placeholder="Paste your Gemini API key">
+  <button id="save">Save key</button>
+</div>
+<button id="gear" class="plain">Settings</button>
+<div id="panel" style="display:none">
+  <label>Subject<select id="subject"><option>Any subject</option><option>Maths</option><option>Further Maths</option><option>Physics</option><option>Chemistry</option><option>Biology</option><option>Economics</option><option>Computer Science</option></select></label>
+  <label>Answer style<select id="style"><option value="Solve step by step, briefly.">Step by step</option><option value="Give only the final answer and one line of reasoning.">Quick answer</option><option value="Do not give the final answer. Give one hint at a time.">Hints only</option><option value="Solve it, then explain the underlying idea and common mistakes.">Teach me</option></select></label>
+  <label>Theme colour<input id="accent" type="color" value="#6c3df4"></label>
+  <label>Text size<select id="size"><option value="14px">Small</option><option value="16px" selected>Medium</option><option value="19px">Large</option></select></label>
+  <label>Mode<select id="mode"><option value="">Light</option><option value="dark">Dark</option></select></label>
+</div>
+<div id="chat"></div>
+<textarea id="q" rows="4" placeholder="Type a question or a follow-up"></textarea>
+<input id="photo" type="file" accept="image/*">
+<button id="ask">Solve</button>
+<button id="fresh" class="plain">New question</button>
+<button id="past" class="plain">Show saved answers</button>
+<button id="wipe" class="plain">Delete saved answers</button>
+<button id="change" class="plain">Change key</button>
+
+<script>
+var MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+var SYSTEM = 'You are an A level tutor. State any final answer clearly. ' +
+  'Write plain text only: no LaTeX and no Markdown. Use symbols such as x^2, sqrt(), pi, integral.';
+var chatLog = [], image = null, key = '';
+
+function el(id) { return document.getElementById(id); }
+
+var PREFS = ['subject', 'style', 'accent', 'size', 'mode'];
+function apply() {
+  var root = document.documentElement;
+  root.style.setProperty('--accent', el('accent').value || '#6c3df4');
+  root.style.setProperty('--size', el('size').value);
+  root.className = el('mode').value;
+}
+PREFS.forEach(function (id) {
+  try { var v = localStorage.getItem('p_' + id); if (v !== null) el(id).value = v; } catch (e) {}
+  el(id).onchange = function () {
+    try { localStorage.setItem('p_' + id, el(id).value); } catch (e) {}
+    apply();
+  };
+});
+apply();
+el('gear').onclick = function () {
+  var p = el('panel');
+  p.style.display = p.style.display === 'none' ? 'block' : 'none';
+};
+
+function copyButton(box, text) {
+  var b = document.createElement('button');
+  b.className = 'plain copy';
+  b.textContent = 'Copy';
+  b.onclick = function () {
+    var t = document.createElement('textarea');
+    t.value = text;
+    t.readOnly = true;
+    document.body.appendChild(t);
+    t.setSelectionRange(0, text.length);
+    b.textContent = document.execCommand('copy') ? 'Copied' : 'Copy failed';
+    document.body.removeChild(t);
+  };
+  box.appendChild(b);
+}
+try { key = localStorage.getItem('gkey') || ''; } catch (e) {}
+if (key) el('setup').style.display = 'none';
+
+el('save').onclick = function () {
+  key = el('key').value.trim();
+  if (!key) return;
+  try { localStorage.setItem('gkey', key); } catch (e) {}
+  el('setup').style.display = 'none';
+};
+el('change').onclick = function () { el('setup').style.display = 'block'; window.scrollTo(0, 0); };
+el('fresh').onclick = function () {
+  chatLog = []; image = null; keep();
+  el('chat').innerHTML = ''; el('q').value = ''; el('photo').value = '';
+};
+
+// Shrink photos so an old phone can handle them
+el('photo').onchange = function () {
+  var file = this.files[0];
+  image = null;
+  if (!file) return;
+  el('ask').disabled = true;
+  var url = URL.createObjectURL(file), img = new Image();
+  img.onload = function () {
+    var s = Math.min(1, 1280 / Math.max(img.width, img.height));
+    var c = document.createElement('canvas');
+    c.width = Math.round(img.width * s);
+    c.height = Math.round(img.height * s);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    image = c.toDataURL('image/jpeg', 0.8).split(',')[1];
+    URL.revokeObjectURL(url);
+    el('ask').disabled = false;
+  };
+  img.onerror = function () { el('ask').disabled = false; alert('Could not read that photo.'); };
+  img.src = url;
+};
+
+function add(text, cls) {
+  var d = document.createElement('div');
+  d.className = 'msg ' + (cls || '');
+  d.textContent = text;
+  el('chat').appendChild(d);
+  return d;
+}
+
+function saved() {
+  try { return JSON.parse(localStorage.getItem('saved')) || []; } catch (e) { return []; }
+}
+function remember(q, a) {
+  var list = saved().concat([{ q: q, a: a }]).slice(-20);
+  try { localStorage.setItem('saved', JSON.stringify(list)); } catch (e) {}
+}
+el('past').onclick = function () {
+  if (el('ask').disabled) return;
+  el('chat').innerHTML = ''; chatLog = [];
+  saved().forEach(function (x) { add(x.q, 'me'); copyButton(add(x.a), x.a); });
+  if (!saved().length) add('No saved answers yet.');
+};
+el('wipe').onclick = function () {
+  try { localStorage.removeItem('saved'); localStorage.removeItem('chat'); } catch (e) {}
+  el('chat').innerHTML = ''; chatLog = [];
+  add('Saved answers deleted.');
+};
+
+function keep() {
+  var pairs = [];
+  for (var n = 0; n + 1 < chatLog.length; n += 2) {
+    pairs.push({ q: chatLog[n].parts[0].text, a: chatLog[n + 1].parts[0].text });
+  }
+  try { localStorage.setItem('chat', JSON.stringify(pairs.slice(-20))); } catch (e) {}
+}
+function show(pairs) {
+  el('chat').innerHTML = ''; chatLog = [];
+  pairs.forEach(function (x) {
+    add(x.q, 'me'); copyButton(add(x.a), x.a);
+    chatLog.push({ role: 'user', parts: [{ text: x.q }] }, { role: 'model', parts: [{ text: x.a }] });
+  });
+}
+try { show(JSON.parse(localStorage.getItem('chat')) || []); } catch (e) {}
+
+function send(i, box, turn) {
+  var x = new XMLHttpRequest();
+  x.open('POST', 'https://generativelanguage.googleapis.com/v1beta/models/' + MODELS[i] + ':generateContent');
+  x.setRequestHeader('Content-Type', 'application/json');
+  x.setRequestHeader('x-goog-api-key', key);
+  x.timeout = 120000;
+  function fail(m) {
+    box.textContent = 'Not solved: ' + m;
+    box.className = 'msg';
+    el('q').value = turn.parts[0].text;
+    el('ask').disabled = false;
+  }
+  x.onload = function () {
+    var data, text = '';
+    try { data = JSON.parse(x.responseText); } catch (e) { return fail('unreadable reply. Try again.'); }
+    if (x.status !== 200) {
+      if (i + 1 < MODELS.length && (x.status === 404 || x.status === 429 || x.status >= 500)) {
+        return send(i + 1, box, turn);
+      }
+      return fail((data.error && data.error.message) || 'error ' + x.status);
+    }
+    try {
+      data.candidates[0].content.parts.forEach(function (p) {
+        if (p.text && !p.thought) text += p.text;
+      });
+    } catch (e) {}
+    if (!text) return fail('empty reply. Try rewording.');
+    box.textContent = text;
+    box.className = 'msg';
+    copyButton(box, text);
+    remember(turn.parts[0].text, text);
+    chatLog.push(turn, { role: 'model', parts: [{ text: text }] });
+    image = null; el('photo').value = '';
+    keep();
+    el('ask').disabled = false;
+  };
+  x.onerror = function () { fail('no connection.'); };
+  x.ontimeout = function () { fail('took too long.'); };
+  x.send(JSON.stringify({
+    systemInstruction: { parts: [{ text: SYSTEM + ' Subject: ' + el('subject').value + '. ' + el('style').value }] },
+    contents: chatLog.concat(turn)
+  }));
+}
+
+el('ask').onclick = function () {
+  var q = el('q').value.trim();
+  if (!key) { el('setup').style.display = 'block'; window.scrollTo(0, 0); return; }
+  if (!q && !image) return;
+  var turn = { role: 'user', parts: [{ text: q || 'Solve the question in this photo.' }] };
+  if (image) turn.parts.push({ inlineData: { mimeType: 'image/jpeg', data: image } });
+  add(q || 'Photo question', 'me');
+  el('q').value = '';
+  el('ask').disabled = true;
+  send(0, add('Working...', 'wait'), turn);
+};
+</script>
+</body>
+</html>
